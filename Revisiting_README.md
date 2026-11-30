@@ -492,6 +492,4 @@ Direct attacks count every queried image, including clean references and initial
 
 Bootstrap intervals resample paired image IDs while holding the five observed runs fixed. Between-run SD separately measures attack or surrogate variation. Neither quantity estimates target-model training variability. See `configs/protocol.json` for the recorded settings.
 
-## Citation and license status
 
-`CITATION.cff` provides software citation metadata. Add the article DOI when available. No software license has been assigned to this repository. Dataset and dependency licenses remain separate.

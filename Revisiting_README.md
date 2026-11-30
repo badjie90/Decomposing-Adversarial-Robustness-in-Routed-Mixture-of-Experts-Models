@@ -4,6 +4,8 @@ This repository contains the implementation for **Controlled Evaluation of Routi
 
 The experiments compare router-targeted and fused-output-targeted Square, HopSkipJump, and transfer-PGD attacks. Four paired evaluations combine clean or adversarial expert features with clean or adversarial routing. The first letter denotes the feature state and the second denotes routing. Thus, CC is clean inference, AA is attacked inference, and AC restores clean routing on attacked features.
 
+The repository also documents a supplementary embedded evaluation of CSA-GMoE under clean and adversarial inputs. Section 9 describes the deployment workflow.
+
 The sparse model is not V-MoE or Switch. The interventions separate routing from combined encoder and expert corruption. They do not isolate individual experts or establish a causal effect of condition supervision.
 
 ## Repository contents
@@ -19,6 +21,7 @@ The sparse model is not V-MoE or Switch. The interventions separate routing from
 | `reference_results/` | Reported aggregate tables and three selected figures |
 | `artifacts/checkpoints.json` | Checkpoint identities, SHA-256 checksums, and installation paths |
 | `tests/` | Metric, attack, data, and checkpoint checks |
+| `Jetson-Adversarial-Evaluation/` (companion package) | Replay preparation, ONNX export, embedded evaluation and paired reporting |
 
 The completed release checks are recorded in [validation notes](docs/VALIDATION.md). Run `sha256sum -c SHA256SUMS` to verify the prepared source files before changing them.
 
@@ -212,6 +215,274 @@ For router-targeted Square at `8/255` and 1,000 queries, the reported values are
 These values are reference results, not universal acceptance tolerances. Check image IDs, checkpoint identity, seeds, budgets, library versions, and raw validity checks before interpreting a discrepancy. GPU kernels and hardware can change numerical outcomes.
 
 The transfer implementation stores acquisition images in float16. The worker that creates a bank trains from the freshly acquired float32 images. Later workers load the stored float16 images. Bank creation order can therefore change surrogate training and transfer results. This release preserves the evaluated implementation.
+
+## 9. Reproduce the embedded hardware evaluation
+
+The embedded study evaluates the same fitted CSA-GMoE checkpoints on an NVIDIA Jetson Orin Nano using fixed clean and adversarial inputs. It does not train models or generate adaptive attacks on the device. It is separate from the full 1,000-image, five-seed GPU evaluation in Sections 1–8.
+
+### 9.1. Deployment protocol and prerequisites
+
+| Setting | Recorded configuration |
+| --- | --- |
+| GPU server | NVIDIA RTX A6000, 48 GB GPU memory; Python 3.9.25, PyTorch 2.8.0, CUDA 12.8 |
+| Embedded device | NVIDIA Jetson Orin Nano Developer Kit, 8 GB, 15 W power mode |
+| Device software | Jetson Linux L4T 39.2.1, Python 3.12, CUDA 13.2, cuDNN 9.20, NumPy 1.26.4, ONNX Runtime GPU 1.28.0 |
+| Inference | ONNX opset 17, FP32, batch size 1, CUDAExecutionProvider, TF32 disabled |
+| Cohorts | 100 images per dataset, stratified by clean dominant route |
+| Attacks | Router-targeted HSJ, Square, transfer-PGD; seed 42; pixel-space Linf epsilon 8/255 |
+| Attack budgets | 1,000 direct queries; transfer surrogate acquisition size 2,000, 100 PGD steps, 3 restarts |
+| Hardware benchmark | Three repetitions per condition; 10 s idle, 10 s warmup, 20 s active; 100 ms power sampling |
+
+Obtain the companion `Jetson-Adversarial-Evaluation.zip` from the authors and extract it in the repository root. The package contains server preparation/export scripts and Jetson inference, telemetry and comparison scripts. It does not contain model weights, datasets or attack pixels. Complete Sections 1–6 first, or obtain the matching raw run artifacts and trained transfer surrogates from the authors. The aggregate reference tables alone cannot reconstruct adversarial pixels.
+
+```bash
+source scripts/common.sh
+WORK="$PWD"
+RES="$OUTPUT_DIR"
+KIT="$WORK/Jetson-Adversarial-Evaluation"
+BDD="$BDD_METADATA"
+NU="$NUIMAGES_METADATA"
+PACKS="$WORK/jetson_adversarial_packs_n100"
+MODELS="$WORK/adversarial_models"
+(cd "$KIT" && sha256sum -c SHA256SUMS)
+```
+
+Use absolute paths for these variables. The companion scripts were originally used in the authors' experiment workspace. Their archived run JSON files must resolve to the actual checkpoints and surrogates, and their manifest and checkpoint hashes must agree with the files being loaded. The public release reserializes selected checkpoints, so original archived hashes may differ from the installed release checkpoint hashes. For a fresh reproduction, generate the primary raw runs with the installed checkpoints and use their associated manifests and surrogates. Do not edit hashes to bypass validation or mix archived and newly generated artifacts.
+
+### 9.2. Construct the fixed deployment cohorts on the GPU server
+
+Use the released deployment cohort JSON files if available. Otherwise reconstruct the route-stratified cohorts from the seed-42 router-targeted HSJ archives. Select independently within each clean dominant-route stratum without replacement, using sampling seed 20261130. The quotas are `[48, 37, 15]` for BDD100K and `[18, 22, 60]` for nuImages. Preserve manifest order after selection. The following reconstruction uses a separate NumPy generator per dataset; verify the resulting IDs against the authors' cohort files before claiming exact reproduction, since the original complete sampling script is not included in the companion archive.
+
+```bash
+python - <<'PY'
+import json, os
+from pathlib import Path
+import numpy as np
+
+root = Path(os.environ.get('OUTPUT_DIR', 'results'))
+output = Path('jetson_cohorts')
+output.mkdir(exist_ok=True)
+for dataset, quotas in {'bdd100k': [48,37,15], 'nuimages': [18,22,60]}.items():
+    manifest = json.loads((root/'manifests'/f'{dataset}_n1000_seed20261029.json').read_text())
+    raw = root/'raw_runs'/f'{dataset}__csa__hsj__target-router__eps-0p03137255__seed-42.npz'
+    with np.load(raw, allow_pickle=False) as z:
+        ids = z['image_ids']
+        routes = z['alpha_clean'].argmax(axis=1)
+    assert ids.tolist() == manifest['image_ids'] and len(ids) == 1000
+    rng = np.random.default_rng(20261130)
+    indices = np.sort(np.concatenate([rng.choice(np.flatnonzero(routes == r), q, replace=False)
+                                      for r, q in enumerate(quotas)]))
+    assert len(np.unique(indices)) == 100
+    cohort = dict(dataset=dataset, sampling_seed=20261130, indices=indices.tolist(),
+                  image_ids=ids[indices].tolist(), route_counts=quotas)
+    path = output/f'{dataset}_n100.json'
+    if path.exists():
+        assert json.loads(path.read_text())['image_ids'] == cohort['image_ids']
+    else:
+        path.write_text(json.dumps(cohort, indent=2)+'\n')
+PY
+```
+
+The original companion `--limit 100` selects a prefix, **not** a stratified cohort. Create a separate patched preparation directory to use the selected indices without changing the original 1,000-image manifests.
+
+```bash
+cp -r "$KIT/server" "$KIT/server_stratified"
+python - "$KIT/server_stratified/prepare.py" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+changes = {
+    'n=a.limit; old={k:v[:n] for k,v in old.items()}': '''n=a.limit
+    assert n==100
+    cohort=json.loads((a.workspace/'jetson_cohorts'/f"{m['dataset']}_n100.json").read_text())
+    indices=np.asarray(cohort['indices'],dtype=int)
+    assert len(indices)==len(np.unique(indices))==n
+    assert np.all((indices>=0)&(indices<1000))
+    assert old['image_ids'][indices].tolist()==cohort['image_ids']
+    old={k:v[indices] for k,v in old.items()}''',
+    "saved['image_ids'][:n]": "saved['image_ids'][indices]",
+    'item=ds[i];': 'item=ds[int(indices[i])];',
+    'sc[i]': 'sc[indices[i]]',
+    'sa[i:i+1]': 'sa[indices[i]:indices[i]+1]',
+    'meta.update(n_images=n,': "meta.update(cohort_indices=indices.tolist(),sampling_seed=cohort['sampling_seed'],n_images=n,",
+}
+for old,new in changes.items():
+    assert s.count(old)==1, old
+    s=s.replace(old,new)
+p.write_text(s)
+PY
+python -m py_compile "$KIT/server_stratified/prepare.py"
+```
+
+Run the patch only once on a fresh copy. Retain the cohort JSON files and patched code for reproducibility.
+
+### 9.3. Generate matched replay packs
+
+On the GPU server, activate the experiment environment and choose an available GPU (`cuda:0` below). First audit the six selected run families.
+
+```bash
+python "$KIT/server_stratified/prepare_suite.py" \
+  --workspace "$WORK" --results "$RES" \
+  --bdd-metadata "$BDD" --nu-metadata "$NU" --output "$PACKS" \
+  --device cuda:0 --seeds 42 --primary-only --limit 100 --dry-run
+```
+
+Remove `--dry-run` to prepare all six packs. The script reuses the original target checkpoints and trained transfer surrogates. It regenerates adversarial pixels where necessary and computes new GPU-server reference predictions on exactly the exported pixels. Each pack contains `clean.npy`, `adv.npy`, `desktop.npz` and `pack.json`. Inputs are unnormalized FP32 tensors in [0,1], following the original resize and center-crop procedure. The script checks perturbation norms, labels and checkpoint identity.
+
+Verify the image IDs and order across all three packs per dataset against the deployment cohort JSON. Retain the `archived_output_match` flag. Regenerated attacks can differ from historical outputs; the newly computed server predictions are the valid paired comparator. Do not compare the reduced deployment cohort directly with the full five-seed GPU results.
+
+### 9.4. Export the exact CSA-GMoE checkpoints
+
+Set `BDD_RUN` and `NU_RUN` to the model run directories containing `checkpoints/best.pt`, as identified by the dry-run commands above. Install `onnx` in the server environment if absent, and record its version. Export one model per dataset using the matching pack.
+
+```bash
+for dataset in bdd100k nuimages; do
+  if [ "$dataset" = bdd100k ]; then
+    META="$BDD"; RUN="$BDD_RUN"
+  else
+    META="$NU"; RUN="$NU_RUN"
+  fi
+  python "$KIT/server/export_matching.py" --workspace "$WORK" \
+    --pack "$PACKS/${dataset}__csa__hsj__target-router__eps-0p03137255__seed-42" \
+    --metadata-dir "$META" --run-dir "$RUN" --output "$MODELS/$dataset"
+done
+```
+
+The exporter writes `model.onnx` and `identity.json` with checkpoint and graph hashes, class and expert order, and input-space information. The graph accepts batch-one pixel tensors and includes normalization internally. It exposes fused probabilities, routing weights and standalone expert probabilities. Do not substitute checkpoints from another CSA-GMoE experiment, or normalize the inputs twice.
+
+### 9.5. Transfer and configure the Jetson
+
+Copy the companion archive, six complete packs and both exported model directories to the Jetson, using SCP or another verified transfer method. For example, from the server with SSH access to the board:
+
+```bash
+# Replace with the actual SSH user and hostname.
+JETSON=user@jetson-host
+scp -r "$KIT" "$PACKS" "$MODELS" "$JETSON:~/"
+```
+
+On Jetson, use its native ARM64 CUDA-compatible environment. Do not copy the x86 server Conda environment. The recorded deployment used a Jetson-compatible ONNX Runtime GPU build `1.28.0+reachy.jp72.cu132.sm87`. Obtain a compatible ARM64 wheel for the installed Jetson Linux/CUDA/cuDNN stack; a generic CPU wheel is not a substitute. For a new environment, install the locally obtained wheel as follows.
+
+```bash
+python3 -m venv ~/csa_jetson_env
+source ~/csa_jetson_env/bin/activate
+python -m pip install numpy==1.26.4
+# Set ORT_WHEEL to the actual compatible ARM64 wheel path before running.
+python -m pip install "$ORT_WHEEL"
+```
+
+Skip environment creation if a verified working environment already exists. On the board, check the runtime and capture the environment before evaluation.
+
+```bash
+source ~/csa_jetson_env/bin/activate
+cd ~/Jetson-Adversarial-Evaluation
+sha256sum -c SHA256SUMS
+python -c 'import onnxruntime as o; print(o.__version__, o.get_available_providers()); assert "CUDAExecutionProvider" in o.get_available_providers()'
+python jetson/test_core.py
+sudo nvpmodel -q
+bash jetson/capture_environment.sh ~/adversarial_environment
+tegrastats --interval 100
+# Stop tegrastats with Ctrl-C after confirming VDD_IN telemetry.
+```
+
+Verify that the board is in its 15 W mode before measurement. Use stable cooling and no competing workload. Do not assume a power-mode identifier is portable across Jetson configurations.
+
+### 9.6. Validate and run embedded inference
+
+Perform a short smoke test in a separate directory before the final benchmark.
+
+```bash
+python jetson/evaluate.py \
+  --pack ~/jetson_adversarial_packs_n100/bdd100k__csa__hsj__target-router__eps-0p03137255__seed-42 \
+  --onnx ~/adversarial_models/bdd100k/model.onnx \
+  --identity ~/adversarial_models/bdd100k/identity.json \
+  --output ~/adversarial_smoke --benchmark both \
+  --repeats 1 --idle 5 --warmup 5 --duration 10
+```
+
+The runner verifies graph and pack hashes, checks perturbation bounds and clean numerical parity (absolute tolerance 2e-5, relative tolerance 2e-4), and profiles provider placement. Inspect `metadata.json` for actual CUDA and CPU node placement. A CUDA provider listing alone does not establish GPU-only execution. Do not loosen tolerances after a failure.
+
+Run the complete experiment in a fresh result directory.
+
+```bash
+python jetson/run_suite.py --packs ~/jetson_adversarial_packs_n100 \
+  --models ~/adversarial_models --results ~/jetson_adversarial_results
+```
+
+The suite performs predictive evaluation on every image, then benchmarks clean inference once per dataset and each of the three adversarial conditions. This gives eight conditions and 24 benchmark repetitions. Timing cycles the first 32 prepared tensors. Host latency includes synchronous runtime dispatch and host-device transfers but excludes preprocessing, graph loading, attack generation and metric reduction. Throughput divides completed inferences by elapsed active time. Power integration uses the VDD_IN module input rail, not whole-board or wall-plug power. Preserve incomplete runs separately before retrying.
+
+### 9.7. Reduce results and reproduce the deployment tables
+
+Copy the device results and environment capture back to the analysis machine. Preserve the matching pack directories with `desktop.npz` and `pack.json`; the large image arrays are not needed for this reduction. With the companion package and NumPy available, run:
+
+```bash
+python "$KIT/jetson/compare.py" --packs "$PACKS" \
+  --results /path/to/jetson_adversarial_results \
+  --output desktop_vs_jetson_n100.csv
+```
+
+This produces paired platform statistics with 5,000 image-bootstrap replicates. The platform difference is Jetson minus GPU server. A zero macro-F1 difference indicates identical scores, not zero predictive performance. The bootstrap quantifies image variation conditional on seed 42; it does not estimate variability across attack seeds or independently trained models.
+
+To consolidate the hardware measurements, save the following script as `summarize_hardware.py` or run it directly. It reads the per-pack `benchmark.csv` files, checks the expected conditions and reports means and sample SD across three repetitions.
+
+```bash
+python - /path/to/jetson_adversarial_results <<'PY'
+import csv, json, sys
+from pathlib import Path
+import numpy as np
+root = Path(sys.argv[1])
+metrics = ['mean_host_latency_ms', 'p95_host_latency_ms', 'throughput_images_s',
+           'idle_module_power_w', 'active_module_power_w',
+           'module_energy_per_inference_j', 'incremental_module_energy_per_inference_j']
+groups = {}
+for path in root.glob('*/benchmark.csv'):
+    assert (path.parent/'COMPLETED.json').is_file()
+    m = json.loads((path.parent/'metadata.json').read_text())['pack']
+    assert m['seed']==42 and m['n_images']==100 and abs(m['epsilon']-8/255)<1e-10
+    with path.open() as f:
+        for row in csv.DictReader(f):
+            condition = 'clean' if row['condition']=='clean' else m['attack']
+            groups.setdefault((m['dataset'], condition), []).append(row)
+expected = {(d,c) for d in ('bdd100k','nuimages') for c in ('clean','hsj','square','transfer_pgd')}
+assert set(groups)==expected
+rows=[]
+for (dataset,condition), records in sorted(groups.items()):
+    assert sorted(int(r['repeat']) for r in records)==[1,2,3]
+    result=dict(dataset=dataset,condition=condition,repetitions=3)
+    for key in metrics:
+        values=np.array([float(r[key]) for r in records])
+        assert np.isfinite(values).all()
+        result[key+'_mean']=values.mean()
+        result[key+'_sd']=values.std(ddof=1)
+    rows.append(result)
+with open('hardware_summary_n100.csv','w',newline='') as f:
+    writer=csv.DictWriter(f,fieldnames=list(rows[0]))
+    writer.writeheader(); writer.writerows(rows)
+PY
+```
+
+Use the two consolidated CSV files to produce three manuscript tables:
+
+| Table | Metrics |
+| --- | --- |
+| Embedded robustness | Jetson route ASR, routing L1 shift and macro F1; 95% image-bootstrap intervals for ASR and macro F1 |
+| Embedded hardware performance | Mean/p95 latency, throughput, idle/active module power, total/incremental module energy per inference; mean and sample SD |
+| Appendix numerical agreement | Dominant-route agreement, thresholded prediction agreement, fused probability MAE, paired ASR and macro-F1 differences |
+
+Route ASR and routing displacement have no attacked-versus-clean contrast for clean inputs; report a dash, not an artificial zero. Module energy per inference is integrated active energy divided by completed inferences. Incremental energy subtracts the estimated idle energy over the active interval. Inspect raw telemetry for gaps and thermal instability before accepting measurements.
+
+### 9.8. Reference results and preservation
+
+The recorded deployment results below are reference values, not acceptance thresholds for new runs.
+
+| Dataset | Clean macro F1 | HSJ macro F1 | Square macro F1 | Transfer-PGD macro F1 |
+| --- | ---: | ---: | ---: | ---: |
+| BDD100K | 0.842 | 0.837 | 0.756 | 0.827 |
+| nuImages | 0.777 | 0.776 | 0.513 | 0.701 |
+
+Across the eight conditions, mean host latency ranges from 49.36 to 49.92 ms, throughput from 20.03 to 20.26 images/s, and module energy from 0.5288 to 0.5341 J/inference. Thresholded prediction agreement is 100% across platforms; HSJ dominant-route agreement is 93% on BDD100K and 92% on nuImages. These results establish inference feasibility under the evaluated conditions, not closed-loop driving safety or robustness to adaptive on-device attacks.
+
+Preserve the cohort JSON files, exact checkpoint and graph identities, pack metadata, paired outputs, `COMPLETED.json`, provider profiles, raw power logs, benchmark CSVs, consolidated tables and environment captures. Keep datasets, attack pixels and weights outside Git unless redistribution is permitted. Publish the companion source package and aggregate CSVs alongside the repository release to support independent reproduction. Update the release checksum manifest after adding or modifying tracked source files.
 
 ## Protocol and interpretation
 
